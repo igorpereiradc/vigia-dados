@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: '37 6 * * 1'
   workflow_dispatch:
+    inputs:
+      bootstrap:
+        description: Validar e publicar o rascunho do primeiro release
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -39,6 +44,7 @@ jobs:
       - name: Testar o contrato dos pacotes
         run: python -m unittest discover -s pipeline
       - name: Baixar, gerar e validar antes de publicar
+        if: ${{ !inputs.bootstrap }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/vigia" release-local
@@ -61,6 +67,19 @@ jobs:
           python -u pipeline/atualizar.py verify --output release-local 2>&1 |
             tee -a "$RUNNER_TEMP/vigia/validacao.log"
           test "$tag" = "$(jq -er .tag release-local/manifest.json)"
+          ls -lh release-local >> "$GITHUB_STEP_SUMMARY"
+      - name: Validar a primeira carga em rascunho
+        if: ${{ inputs.bootstrap }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/vigia" release-local
+          tag="$(date -u +dados-%Y-%m-%d)"
+          test -z "$(gh release list --limit 100 --json tagName,isDraft,isPrerelease |
+            jq -r '[.[] | select((.isDraft or .isPrerelease | not) and (.tagName | test("^dados-[0-9]{4}-[0-9]{2}-[0-9]{2}$")))] | .[0].tagName // empty')"
+          test "$(gh release view "$tag" --json isDraft --jq .isDraft)" = true
+          gh release download "$tag" --pattern manifest.json --pattern 'delta_*.json.gz' --pattern CHANGELOG.md --dir release-local
+          test "$tag" = "$(jq -er .tag release-local/manifest.json)"
+          python -u pipeline/atualizar.py verify --output release-local
           ls -lh release-local >> "$GITHUB_STEP_SUMMARY"
       - name: Guardar relatório e pacotes da execução
         if: always() && hashFiles('release-local/manifest.json') != ''
