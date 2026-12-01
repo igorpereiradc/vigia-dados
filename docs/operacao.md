@@ -57,3 +57,14 @@ mantém camadas anteriores e permite calcular as alterações desde a última
 publicação. Para migrar de uma execução local, envie os arquivos validados
 daquela pasta ao release com a mesma tag indicada no manifesto. Teste o
 manifesto e os pacotes por HTTP sem autenticação antes de marcar como latest.
+
+## Primeira carga validada localmente
+
+Se a infraestrutura de origem estiver fora do ar no primeiro processamento,
+é possível carregar o conjunto local já verificado em um **rascunho** de
+`dados-AAAA-MM-DD` com a data UTC corrente. Depois, rode
+`gh workflow run atualizar.yml -f bootstrap=true --repo igorpereiradc/vigia-dados`.
+A execução baixa o rascunho, valida os 54 arquivos, confere a UF e os hashes,
+e só então publica. Esse modo aceita apenas a primeira publicação. As
+execuções semanais seguintes baixam as fontes e podem aproveitar as cópias
+válidas dos releases anteriores se uma delas estiver fora do ar.
