@@ -1,0 +1,21 @@
+# Builds and local configuration
+.env
+.env.*
+local.properties
+*.jks
+*.keystore
+*.p12
+*.pem
+*.apk
+*.aab
+*.pbf
+*.sqlite
+*.db
+*.geojson
+*.csv
+*.json.gz
+__pycache__/
+.venv/
+.cache/
+build/
+release-local/
