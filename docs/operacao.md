@@ -68,3 +68,8 @@ A execução baixa o rascunho, valida os 54 arquivos, confere a UF e os hashes,
 e só então publica. Esse modo aceita apenas a primeira publicação. As
 execuções semanais seguintes baixam as fontes e podem aproveitar as cópias
 válidas dos releases anteriores se uma delas estiver fora do ar.
+
+Pacotes acima de 5 MB são repartidos em até quatro arquivos numerados.
+Cada parte e o gzip reconstituído têm SHA-256 no manifesto. O leitor
+reconstitui o pacote antes de aplicar a UF. Um manifesto com partes exige
+Vigia 2.6 RC (versionCode 18). O limite global por gzip é 20 MB.

@@ -162,6 +162,36 @@ def asset_name(uf, layer):
     return f"delta_{uf}{'_ANTT' if layer == 'antt' else ''}.json.gz"
 
 
+def package_files(name, raw, max_bytes=MAX_COMPRESSED):
+    if len(raw) <= max_bytes:
+        return [(name, raw)]
+    return [(f"{name}.part{index:03d}", raw[start:start + max_bytes])
+            for index, start in enumerate(range(0, len(raw), max_bytes), 1)]
+
+
+def read_package(folder, name, package, tag):
+    size = package["tamanho"]
+    require(type(size) is int and 0 < size <= 20_000_000, "Tamanho do pacote inválido")
+    parts = package.get("partes")
+    if parts is None:
+        require(size <= MAX_COMPRESSED, "Pacote acima do limite sem divisão")
+        return (folder / name).read_bytes()
+    require(type(parts) is list and 2 <= len(parts) <= 4, "Número de partes inválido")
+    raw = bytearray()
+    for index, part in enumerate(parts, 1):
+        filename = f"{name}.part{index:03d}"
+        require(part["arquivo"] == filename and part["url"] == f"{DOWNLOAD}/{tag}/{filename}",
+                "Origem da parte inválida")
+        lim = part["tamanho"]
+        require(type(lim) is int and 0 < lim <= MAX_COMPRESSED and len(raw) + lim <= size,
+                "Parte acima do limite")
+        content = (folder / filename).read_bytes()
+        require(len(content) == lim and hashlib.sha256(content).hexdigest() == part["sha256"],
+                "SHA-256 ou tamanho da parte divergente")
+        raw.extend(content)
+    return bytes(raw)
+
+
 def check_evidence(item):
     require(type(item) is dict and set(item) == {"id", "fonte", "id_origem", "data", "evidencia"},
             "Tombstone inválido")
@@ -201,7 +231,7 @@ def verify(folder, geography, previous=None):
     when = datetime.fromisoformat(stamp)
     require(type(version) is int and version > 0 and int(when.timestamp()) == version and
             tag == when.strftime("dados-%Y-%m-%d"), "Identificação inválida do release")
-    require(manifest["schema"] == 2 and manifest["minApp"] == MIN_APP
+    require(manifest["schema"] == 2 and manifest["minApp"] in (MIN_APP, 18)
             and manifest["baseline"] == BASELINE["count"] and set(manifest["ufs"]) == set(UFS.values()),
             "Manifest incompatível")
     result, ids = {}, set()
@@ -214,8 +244,8 @@ def verify(folder, geography, previous=None):
             name = asset_name(uf, layer)
             require(package["arquivo"] == name and package["url"] == f"{DOWNLOAD}/{tag}/{name}"
                     and package["fontes"] == sorted(LAYERS[layer]), "Origem do pacote inválida")
-            blob = (folder / name).read_bytes()
-            require(0 < len(blob) <= MAX_COMPRESSED and len(blob) == package["tamanho"]
+            blob = read_package(folder, name, package, tag)
+            require(0 < len(blob) <= 20_000_000 and len(blob) == package["tamanho"]
                     and hashlib.sha256(blob).hexdigest() == package["sha256"], "SHA-256 ou tamanho inválido")
             payload = check_payload(blob, uf, layer, version, geography)
             rows = set(payload["radars"])
@@ -299,11 +329,21 @@ def generate(args, geography):
                     differences[uf, (active.get(key) or prior[key])["fonte"], action] += 1
             compressed = gzip.compress(json_bytes({"schema": 2, "versao": version, "uf": uf,
                 "camada": layer, "radars": active, "tombstones": list(tombstones.values())}), mtime=0)
-            require(len(compressed) <= MAX_COMPRESSED, f"Pacote de {uf}/{layer} acima de 5 MB")
-            (args.output / name).write_bytes(compressed)
-            manifest["ufs"][uf]["pacotes"][layer] = {"arquivo": name, "url": f"{DOWNLOAD}/{tag}/{name}",
-                "tamanho": len(compressed), "sha256": hashlib.sha256(compressed).hexdigest(),
-                "contagem": len(active), "fontes": sorted(LAYERS[layer])}
+            require(len(compressed) <= 20_000_000, f"Pacote de {uf}/{layer} acima de 20 MB")
+            files = package_files(name, compressed)
+            for filename, content in files:
+                (args.output / filename).write_bytes(content)
+            item = {"arquivo": name, "url": f"{DOWNLOAD}/{tag}/{name}",
+                    "tamanho": len(compressed), "sha256": hashlib.sha256(compressed).hexdigest(),
+                    "contagem": len(active), "fontes": sorted(LAYERS[layer])}
+            if len(files) > 1:
+                manifest["minApp"] = 18
+                item["partes"] = [
+                    {"arquivo": filename, "url": f"{DOWNLOAD}/{tag}/{filename}",
+                     "tamanho": len(content), "sha256": hashlib.sha256(content).hexdigest()}
+                    for filename, content in files
+                ]
+            manifest["ufs"][uf]["pacotes"][layer] = item
     (args.output / "manifest.json").write_bytes(json_bytes(manifest))
     verify(args.output, geography, previous)
     lines = [f"# Atualização {tag}", "", "Contagens do overlay, com a base 2.4 preservada no app.", "",
