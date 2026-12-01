@@ -1,0 +1,117 @@
+name: Atualizar dados do Vigia
+
+on:
+  schedule:
+    - cron: '37 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: vigia-dados-publicacao
+  cancel-in-progress: false
+
+jobs:
+  publicar:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.13'
+          cache: pip
+          cache-dependency-path: pipeline/requirements.txt
+      - name: Verificar espaço e instalar as dependências
+        run: |
+          set -euo pipefail
+          df -h "$RUNNER_TEMP"
+          free_kib=$(df -Pk "$RUNNER_TEMP" | awk 'NR == 2 {print $4}')
+          test "$free_kib" -ge 6291456
+          sudo apt-get update
+          sudo apt-get install -y osmium-tool
+          python -m pip install -r pipeline/requirements.txt
+      - name: Testar o contrato dos pacotes
+        run: python -m unittest discover -s pipeline
+      - name: Baixar, gerar e validar antes de publicar
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/vigia" release-local
+          tag="$(date -u +dados-%Y-%m-%d)"
+          # A mesma data é idempotente. Só um release concluído autoriza pular.
+          if gh release list --limit 100 --json tagName,isDraft,isPrerelease |
+              jq -e --arg t "$tag" 'any(.[]; .tagName == $t and (.isDraft or .isPrerelease | not))' >/dev/null; then
+            echo "Release do dia já publicado." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          previous=$(gh release list --limit 100 --json tagName,isDraft,isPrerelease |
+            jq -r '[.[] | select((.isDraft or .isPrerelease | not) and (.tagName | test("^dados-[0-9]{4}-[0-9]{2}-[0-9]{2}$"))) | .tagName] | max // empty')
+          comparison=()
+          if [ -n "$previous" ]; then
+            gh release download "$previous" --pattern manifest.json --pattern 'delta_*.json.gz' --dir "$RUNNER_TEMP/vigia/previous"
+            comparison=(--previous "$RUNNER_TEMP/vigia/previous")
+          fi
+          python -u pipeline/atualizar.py build --output release-local "${comparison[@]}" 2>&1 |
+            tee "$RUNNER_TEMP/vigia/validacao.log"
+          python -u pipeline/atualizar.py verify --output release-local 2>&1 |
+            tee -a "$RUNNER_TEMP/vigia/validacao.log"
+          test "$tag" = "$(jq -er .tag release-local/manifest.json)"
+          ls -lh release-local >> "$GITHUB_STEP_SUMMARY"
+      - name: Guardar relatório e pacotes da execução
+        if: always() && hashFiles('release-local/manifest.json') != ''
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: pacotes-vigia
+          path: release-local
+          retention-days: 7
+      - name: Publicar release validado
+        if: success() && hashFiles('release-local/manifest.json') != ''
+        run: |
+          set -euo pipefail
+          tag=$(jq -er .tag release-local/manifest.json)
+          if gh release view "$tag" --json isDraft --jq .isDraft > "$RUNNER_TEMP/vigia/draft"; then
+            test "$(cat "$RUNNER_TEMP/vigia/draft")" = true
+            gh release upload "$tag" release-local/* --clobber
+          else
+            gh release create "$tag" release-local/* --draft --target "$GITHUB_SHA" \
+              --title "Vigia $tag" --notes-file release-local/CHANGELOG.md
+          fi
+          gh release edit "$tag" --draft=false --latest
+          tag_url="$(gh release view "$tag" --json url --jq .url)"
+          printf '\nRelease publicado: %s\n' "$tag_url" >> "$GITHUB_STEP_SUMMARY"
+      - name: Manter os últimos dez releases gerenciados
+        if: success()
+        run: |
+          set -euo pipefail
+          gh release list --limit 100 --json tagName,isDraft,isPrerelease |
+            jq -r '[.[] | select((.isDraft or .isPrerelease | not) and (.tagName | test("^dados-[0-9]{4}-[0-9]{2}-[0-9]{2}$"))) | .tagName] | sort | reverse | .[10:][]' |
+            while IFS= read -r tag; do gh release delete "$tag" --yes; done
+
+  relatar-falha:
+    if: failure()
+    needs: publicar
+    permissions:
+      issues: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Registrar falha operacional
+        run: |
+          set -euo pipefail
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          title="Atualização Vigia falhou · $GITHUB_RUN_ID"
+          if [ -z "$(gh issue list --repo "$GITHUB_REPOSITORY" --search "\"$title\" in:title" --json number --jq '.[0].number // empty')" ]; then
+            {
+              printf 'A execução semanal ou manual terminou com falha.\n\n'
+              printf 'Consulte o passo marcado em vermelho, o resumo e os artefatos em %s.\n\n' "$run_url"
+              printf 'Se a geração ou validação falhou, o release anterior continua disponível.\n'
+            } > "$RUNNER_TEMP/vigia-issue.md"
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body-file "$RUNNER_TEMP/vigia-issue.md"
+          fi
