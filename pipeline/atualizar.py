@@ -63,13 +63,26 @@ class Geography:
         return min((self.codes[index] for index in matches), default=None)
 
 
+def fetch_geofabrik(url, destination):
+    if shutil.which("curl"):
+        subprocess.run(["curl", "--fail", "--silent", "--show-error", "--location", "--ipv4",
+                        "--retry", "3", "--retry-all-errors", "--connect-timeout", "20",
+                        "--max-time", "900", "--user-agent", USER_AGENT, url,
+                        "--output", str(destination)], check=True)
+    else:
+        request = Request(url, headers={"User-Agent": USER_AGENT})
+        with urlopen(request, timeout=180) as source, destination.open("wb") as output:
+            shutil.copyfileobj(source, output, length=1024 * 1024)
+
+
 def extract_osm(path, scratch):
     if path is None:
         path = scratch / "brasil.osm.pbf"
-        expected = download(PBF + ".md5", 256).decode("ascii").split()[0]
-        request = Request(PBF, headers={"User-Agent": USER_AGENT})
-        with urlopen(request, timeout=180) as source, path.open("wb") as output:
-            shutil.copyfileobj(source, output, length=1024 * 1024)
+        checksum = scratch / "geofabrik.md5"
+        fetch_geofabrik(PBF + ".md5", checksum)
+        require(checksum.stat().st_size <= 256, "Arquivo MD5 inesperado")
+        expected = checksum.read_text(encoding="ascii").split()[0]
+        fetch_geofabrik(PBF, path)
         with path.open("rb") as file:
             require(hashlib.file_digest(file, "md5").hexdigest() == expected, "MD5 do PBF não confere")
     if shutil.which("osmium"):
@@ -233,14 +246,17 @@ def generate(args, geography):
             deleted.update((item["id"], item) for item in old["tombstones"])
             prior_by_id.update((key, uf) for key in active.keys() | deleted.keys())
     warnings, updated = {}, Counter()
+    if args.antt_data:
+        warnings["antt"] = "Recurso oficial em cópia local, conferido com o catálogo na data indicada no arquivo."
     with tempfile.TemporaryDirectory(dir=args.output.parent) as scratch:
         loaders = {"osm": (lambda: extract_osm(args.pbf, Path(scratch)), 1_000),
-                   "cttu-recife": (cttu_recife.fetch, 30), "antt": (antt.fetch, 500)}
+                   "cttu-recife": (cttu_recife.fetch, 30),
+                   "antt": (lambda: antt.fetch(args.antt_catalog, args.antt_data), 500)}
         for source, (load, minimum) in loaders.items():
             print(f"Obtendo {source}", flush=True)
             try:
                 active, inactive = source_records(load, source, minimum, geography)
-            except (ValueError, KeyError, OSError, URLError, RuntimeError) as error:
+            except (ValueError, KeyError, OSError, URLError, RuntimeError, subprocess.CalledProcessError) as error:
                 if previous is None or not any(row["fonte"] == source for layers in previous.values()
                         for payload in layers.values() for row in payload["radars"].values()):
                     raise
@@ -308,7 +324,11 @@ def main():
     parser.add_argument("--pbf", type=Path)
     parser.add_argument("--malha", type=Path)
     parser.add_argument("--date")
+    parser.add_argument("--antt-catalog", type=Path)
+    parser.add_argument("--antt-data", type=Path)
     args = parser.parse_args()
+    if bool(args.antt_catalog) != bool(args.antt_data):
+        parser.error("Informe catálogo oficial e recurso em conjunto.")
     geography = Geography(args.malha.read_bytes() if args.malha else download(GEOGRAPHY, 8_000_000))
     if args.mode == "verify":
         verify(args.output, geography)
