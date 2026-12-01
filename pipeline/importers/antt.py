@@ -10,8 +10,9 @@ PORTAL = "https://dados.antt.gov.br"
 ATTRIBUTION = dict(nome="ANTT/SUROD", licenca="Creative Commons Atribuição", url=PORTAL + "/dataset/radar")
 
 
-def fetch():
-    metadata = json.loads(download(PORTAL + "/api/3/action/package_show?id=radar"))["result"]
+def fetch(catalog=None, cached=None):
+    metadata = json.loads(catalog.read_bytes() if catalog else
+                          download(PORTAL + "/api/3/action/package_show?id=radar"))["result"]
     if metadata["license_id"] != "cc-by":
         raise ValueError("Licença ANTT mudou.")
     resource = max((r for r in metadata["resources"] if r["format"].lower() == "json"),
@@ -19,7 +20,10 @@ def fetch():
     if not resource["url"].startswith(PORTAL + "/"):
         raise ValueError("Recurso fora do portal esperado.")
     stamp = datetime.fromisoformat(resource["last_modified"]).replace(tzinfo=timezone.utc).isoformat()
-    entries = json.loads(download(resource["url"]))["radar"]
+    body = cached.read_bytes() if cached else download(resource["url"])
+    if cached and len(body) != int(resource["size"]):
+        raise ValueError("Cópia ANTT não tem o tamanho declarado pelo recurso oficial.")
+    entries = json.loads(body)["radar"]
     rows = []
     for item in entries:
         try:
